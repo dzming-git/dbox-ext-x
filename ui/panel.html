@@ -387,6 +387,16 @@
   #view-cache, #view-settings, #view-stars {
     flex: 1; overflow-y: auto; min-height: 0; padding: 12px;
   }
+  /* 浏览流的 scroll anchoring：**保持浏览器原生默认（auto），不要关**。
+     2026-10-13 实测结论（scripts/x_scroll_diag.js，可直接复跑）：
+       · 原生锚定开着时，面板自己的补偿器 lsApply 全程 applied=0
+         —— 位置修正实际由浏览器完成，它干得比 JS 那条路更及时。
+       · 面板补偿器 lsCompensate 只有一个触发点（_brRO 观察 brList，见 armBrowseRO）：
+         2.6 秒快滚里只被调用 3 次，而同期 scrollHeight 变动 6673px
+         → 覆盖率约 1 次/秒，远低于布局变化频率。
+     所以：关掉原生锚定（overflow-anchor:none）会把补偿从"近乎全覆盖"降到"约 1 次/秒"，
+     抖动只会更明显 —— 别关。真要收口，应该提高 lsCompensate 的覆盖率，
+     而不是撤掉浏览器那条更及时的通道。 */
   .bm-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
   .bm-toolbar button { flex: 1; border-radius: 9px; padding: 9px 10px; font-size: 13px; cursor: pointer; border: 1px solid #e3e6eb; }
   .bm-toolbar .primary { background: #1d9bf0; color: #fff; border-color: #1d9bf0; }
@@ -6102,6 +6112,20 @@
   // 基准用**内容坐标系**（滚动内容里的绝对位置）：用户滚动只改 scrollTop、不改内容坐标，
   // 所以基准采得早也不会被滚动带偏；只有布局高度变化才让基准卡的内容坐标移动，移动多少补多少。
   let _lsRef = null;              // { tid, y }：y = 基准卡在内容坐标系里的位置
+  // 计数：这套补偿最难排查的地方是「静默」—— lsApply 找不到基准卡就 return，
+  // 外面既不知道它跑过、也不知道它没跑。故把关键计数挂到 window.__dboxScrollDiag
+  // （控制台执行 __dboxScrollDiag 即可看：漏补几次、补了多少、被状态门挡了几次）。
+  window.__dboxScrollDiag = {
+    lsSample: { calls: 0, nullSnap: 0 },
+    lsApply: { calls: 0, applied: 0, skippedNoSnap: 0, skippedNoBase: 0, sumDelta: 0, maxDelta: 0 },
+    lsCompensate: { calls: 0, skippedState: 0 },
+    reset: function () {
+      this.lsSample = { calls: 0, nullSnap: 0 };
+      this.lsApply = { calls: 0, applied: 0, skippedNoSnap: 0, skippedNoBase: 0, sumDelta: 0, maxDelta: 0 };
+      this.lsCompensate = { calls: 0, skippedState: 0 };
+    },
+  };
+  let _lsWarnAt = 0;
   function lsSnapshot() {
     if (!brList || !viewBrowse) return null;
     const tv = topVisibleCard();
@@ -6112,19 +6136,41 @@
     return { tid: String(tv.tid),
              y: Math.round(viewBrowse.scrollTop + (el.getBoundingClientRect().top - rCont.top)) };
   }
-  function lsSample() { _lsRef = lsSnapshot(); }
+  function lsSample() {
+    const D = window.__dboxScrollDiag; D.lsSample.calls++;
+    _lsRef = lsSnapshot();
+    if (!_lsRef) D.lsSample.nullSnap++;
+  }
   function lsApply(snap) {
-    if (!snap || !brList || !viewBrowse) return;
+    const D = window.__dboxScrollDiag; D.lsApply.calls++;
+    if (!snap || !brList || !viewBrowse) { D.lsApply.skippedNoSnap++; return; }
     const el = brList.querySelector(`.bm-card[data-tid="${CSS.escape(String(snap.tid))}"]`);
-    if (!el) return;              // 基准卡已被回收：不猜落点，等下一次采样
+    if (!el) {
+      // 基准卡已被回收：不猜落点，等下一次采样 —— 但这段位移**没人补**，
+      // 正是「快滚时位置跳一下」的嫌疑人（基准卡取的是视口最上沿那张，
+      // 而向下快滚时它恰是最先被回收的）。这里计数 + 限流告警，别让它再静默。
+      D.lsApply.skippedNoBase++;
+      const now = Date.now();
+      if (now - _lsWarnAt > 5000) {
+        _lsWarnAt = now;
+        try { console.warn('[x/scroll] 补偿基准卡已被回收，本次高度位移未补偿（skippedNoBase=' + D.lsApply.skippedNoBase + '）'); } catch (_) {}
+      }
+      return;
+    }
     const rCont = viewBrowse.getBoundingClientRect();
     const y2 = Math.round(viewBrowse.scrollTop + (el.getBoundingClientRect().top - rCont.top));
     const d = y2 - snap.y;
-    if (d) viewBrowse.scrollTop += d;
+    if (d) {
+      D.lsApply.applied++;
+      D.lsApply.sumDelta += Math.abs(d);
+      if (Math.abs(d) > D.lsApply.maxDelta) D.lsApply.maxDelta = Math.abs(d);
+      viewBrowse.scrollTop += d;
+    }
   }
   // 定位阶段（brRestoring / brAwaitingRestore）由 anchorTo / restore 那套负责，这里不叠加。
   function lsCompensate() {
-    if (!brUserScrolled || brRestoring || brAwaitingRestore) return;
+    const D = window.__dboxScrollDiag; D.lsCompensate.calls++;
+    if (!brUserScrolled || brRestoring || brAwaitingRestore) { D.lsCompensate.skippedState++; return; }
     lsApply(_lsRef);
     lsSample();                   // 补完即重采基准，同一位移不会被重复补偿
   }
