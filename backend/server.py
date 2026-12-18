@@ -320,6 +320,23 @@ def create_blueprint(host):
     def _cache_key(url):
         return hashlib.md5(url.encode('utf-8')).hexdigest()
 
+    def _normalize_media_url(url):
+        """缓存键归一化：format/name 只是取图尺寸档，不属于资源身份。"""
+        try:
+            sp = urllib.parse.urlsplit(url)
+            if sp.query:
+                q = [(k, v) for k, v in urllib.parse.parse_qsl(sp.query, keep_blank_values=True)
+                     if k not in ('format', 'name')]
+                return urllib.parse.urlunsplit((sp.scheme, sp.netloc, sp.path,
+                                                urllib.parse.urlencode(q), ''))
+        except Exception:
+            pass
+        return url
+
+    def _allowed_media_url(url):
+        hostname = urllib.parse.urlparse(url).hostname or ''
+        return hostname.endswith('twimg.com') or hostname in ('x.com', 'twitter.com')
+
     def _unified_budget_bytes():
         """统一缓存预算（字节）：内容（文字/列表/资料）与媒体（头像/图/视频字节）
         共用这一份预算，按全局 LRU 淘汰。优先读取中心「缓存管理」页（按字节存储）
@@ -1439,14 +1456,14 @@ def create_blueprint(host):
         'cache_max_mb': 512,          # 本地媒体缓存上限（MB）
         # ---- 首页（关注流）后台预取 ----
         'home_enabled': True,
-        'home_interval_min': 120,
+        'home_interval_min': 30,
         'home_pages': 3,              # 每次抓取页数（每页 50 条）
         'home_prefetch_media': True,
-        # 图片与视频分开限量：单张图片百 KB 级、单个视频可达 89MB，不分开控量的话
-        # 几段视频就能把已缓存的图片全挤掉，反而比不预取更慢。图片是预取的主要收益来源，
-        # 150 张约 15MB，远小于缓存预算（列表一次返回上千条，限太少会很快进入「现拉」区）。
+        # 图片与视频分开限量：单张图片百 KB 级、单个视频可达 130MB，不分开控量的话
+        # 几段视频就能把已缓存的图片全挤掉。图片是预取的主要收益来源，150 张约 15MB。
+        # 视频按 atime LRU 淘汰：没人看的旧视频会被顶掉，用户正在看的由前端浏览预热保活。
         'home_image_limit': 150,
-        'home_video_limit': 3,        # 视频体积大，严格限量
+        'home_video_limit': 20,
         # ---- 书签 / 喜欢 后台同步 ----
         # 这两个列表变动远不如首页频繁，默认关闭、间隔拉长（12 小时），
         # 由用户在设置页按需开启。
@@ -3325,9 +3342,7 @@ def create_blueprint(host):
         if not url or not url.startswith('http'):
             return jsonify({'success': False, 'message': '缺少合法的 u 参数'}), 400
         # 只允许 twimg 域名，防任意 URL 代理（SSRF）
-        from urllib.parse import urlparse
-        hostname = urlparse(url).hostname or ''
-        if not (hostname.endswith('twimg.com') or hostname in ('x.com', 'twitter.com')):
+        if not _allowed_media_url(url):
             return jsonify({'success': False, 'message': '仅允许代理 twimg 媒体'}), 403
 
         mtype = (request.args.get('type') or '').lower()
@@ -3335,20 +3350,8 @@ def create_blueprint(host):
         # 用于「某张图被坏缓存（旧 bug 期写入的空/残缺响应）卡住、怎么刷新都不出」时，
         # 以推文为单位重新获取——前端给该媒体 URL 追加 &force=1 即可覆盖坏缓存。
         force = request.args.get('force') in ('1', 'true', 'yes')
-        # ── 缓存键归一化：format/name 只是「向上游取图的尺寸档」，不属于资源身份 ──
-        # 任务侧 run.py 的「缓存即下载」按 md5(原始URL) 查同一个媒体缓存目录（_cache_hit_path）：
-        # 两边必须用同一个键，否则任务永远查不中、每次都要回源重下（撞上代理就整单失败）。
-        # 这里把尺寸参数摘掉，键与取图 URL 都归一到原始 URL——代价是取图不再走缩略档尺寸
-        # （上游返回原图，流量略增），换来预览过的媒体可直接本地拷贝入库、完全不出网。
-        try:
-            _sp = urllib.parse.urlsplit(url)
-            if _sp.query:
-                _q = [(k, v) for k, v in urllib.parse.parse_qsl(_sp.query, keep_blank_values=True)
-                      if k not in ('format', 'name')]
-                url = urllib.parse.urlunsplit(
-                    (_sp.scheme, _sp.netloc, _sp.path, urllib.parse.urlencode(_q), ''))
-        except Exception:
-            pass
+        # 归一化键：与后台预取、预热端点、任务侧缓存即下载共用同一份规则。
+        url = _normalize_media_url(url)
         # 命中缓存：直接用本地文件响应（send_file 自动支持 Range）
         if not force:
             hit = _cache_get(url)
@@ -3491,6 +3494,28 @@ def create_blueprint(host):
                 break
             _ev.wait(min(_left, 0.2))
         return _serve_media_partial(tmp_path, ct, request, url, ext)
+
+    @bp.route('/media/prefetch', methods=['GET'])
+    def media_prefetch():
+        """浏览时预热媒体到磁盘 LRU：只启动后台下载，不回传字节，立即返回。
+
+        前端在用户滑动到某条附近时用它预热视频本体——视频常有几十~上百 MB，
+        若在客户端用 <video>/fetch 预热会把整段拉到手机，既费流量又占带宽；
+        这里只在服务端后台落盘，用户真正点开时命中本地文件即可秒开。
+        已缓存或正在下载的 URL 由 _start_media_download / _cache_get 幂等跳过。
+        不要求 login：<video>/img 预热请求无法带 Authorization 头。
+        """
+        url = (request.args.get('u') or '').strip()
+        if not url or not url.startswith('http') or not _allowed_media_url(url):
+            return jsonify({'success': False}), 400
+        url = _normalize_media_url(url)
+        mtype = (request.args.get('type') or '').lower()
+        if _cache_get(url) is not None:
+            return jsonify({'success': True, 'cached': True})
+        ext, _ = _media_ext_ct(url, mtype)
+        tmp_path = os.path.join(_CACHE_LRU_DIR, _cache_key(url) + ext + '.part')
+        _start_media_download(url, tmp_path, ext)
+        return jsonify({'success': True, 'started': True})
 
     @bp.route('/media/cache', methods=['GET'])
     @host.login_required

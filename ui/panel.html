@@ -3862,6 +3862,11 @@
     if (opts && opts.force) s += `&force=1&_=${Date.now()}`;
     return s;
   }
+  // 视频本体预热：指向服务端 /media/prefetch，只在后台落盘、不回传字节（手机零流量）。
+  function prefetchUrl(url, type) {
+    if (!url || !/twimg\.com|pbs\.twimg/.test(url)) return '';
+    return `${API}/media/prefetch?u=${encodeURIComponent(url)}&type=${type || 'video'}`;
+  }
   // 卡片/列表/评论区统一用的尺寸档（改这一处即可整体调档）
   const MEDIA_CARD_SIZE = '900x900';
 
@@ -4378,6 +4383,36 @@
   // 按条数而非像素：与屏幕/卡片高度解耦，量直观可控。
   const _preloadedKeys = new Set(); // rowKey -> 已触发预取（去重，避免重复请求）
   const _prefetchImgs = new Set();  // 在途预取 Image 引用：必须保留，否则请求飞一半被 GC 回收→中断
+  const _videoPrefetched = new Set();   // 视频 URL -> 已触发服务端预热（去重）
+  const _videoPrefetchQueue = [];       // 待预热的视频 URL 队列
+  let _videoPrefetchActive = 0;          // 在途预热请求数（视频大，限制并发避免挤占下载闸门）
+  const _VIDEO_PREFETCH_MAX = 2;
+  function _pumpVideoPrefetch() {
+    while (_videoPrefetchActive < _VIDEO_PREFETCH_MAX && _videoPrefetchQueue.length) {
+      const url = _videoPrefetchQueue.shift();
+      _videoPrefetchActive++;
+      fetch(prefetchUrl(url, 'video')).catch(() => {}).finally(() => {
+        _videoPrefetchActive--;
+        _pumpVideoPrefetch();
+      });
+    }
+  }
+  function prefetchVideosIn(rows, lo, hi) {
+    for (let i = lo; i <= hi; i++) {
+      const row = rows[i];
+      if (!row || row.kind !== 'card') continue;
+      const item = row.item || tweetCacheGet(row.tid);
+      for (const m of ((item && item.media) || [])) {
+        // 视频本体：用 m.url（mp4/m3u8 直链），不是封面。gif 多为短视频，同样预热。
+        if (m && (m.type === 'video' || m.type === 'gif') && m.url
+            && /\.(mp4|m3u8)(\?|$)/i.test(m.url) && !_videoPrefetched.has(m.url)) {
+          _videoPrefetched.add(m.url);
+          _videoPrefetchQueue.push(m.url);
+        }
+      }
+    }
+    _pumpVideoPrefetch();
+  }
   function _mediaUrlsOf(item) {
     const out = [];
     const meds = (item && item.media) || [];
@@ -4395,7 +4430,8 @@
   function preloadMediaNear() {
     const cont = viewBrowse; if (!cont || !_rows.length) return;
     // 受客户端预加载开关控制（默认开；stCfg 尚未加载时按开处理，保证首屏也能预取）
-    const enabled = stCfg ? !!stCfg.client_prefetch_enabled : true;
+    const enabled = (stCfg && stCfg.client_prefetch_enabled !== undefined)
+      ? !!stCfg.client_prefetch_enabled : true;
     if (!enabled) return;
     const off = rowOffsets(); if (!off || off.length !== _rows.length + 1) return;
     const top = cont.scrollTop, vh = cont.clientHeight;
@@ -4430,6 +4466,9 @@
         im.src = u;  // 仅触发缓存，不入 DOM；浏览器同源图片缓存，卡片真正挂载时瞬时命中
       }
     }
+    // 视频本体预热：视频体积大，半径收窄到可见+各1条，避免一次性拉一堆进服务端缓存。
+    // 服务端只在后台落盘，手机端零流量；用户点到时命中本地即可秒开。
+    try { prefetchVideosIn(_rows, Math.max(0, firstVis - 1), Math.min(_rows.length - 1, lastVis + 1)); } catch (_) {}
     // 顺带预取视口相邻卡片的**详情**：见下方 prefetchDetailsNear 的说明
     try { prefetchDetailsNear(_rows, firstVis, lastVis, 1); } catch (_) {}
   }
