@@ -512,7 +512,7 @@ def create_blueprint(host):
     def _start_media_download(url, tmp_path, ext):
         """后台把上游 twimg 读到 .part，完成后登记 LRU 缓存；同一 url 并发只跑一个线程。
 
-        失败后可重试：代理在并发突发时会掐断连接，单次失败即永久放弃会让图片长时间出不来。
+        重试时按 .part 已有字节发 Range 续传、追加写，弱网多断几次也能下完大视频。
         """
         with _media_dl_lock:
             if url in _media_dl_active:
@@ -526,24 +526,29 @@ def create_blueprint(host):
             pass
         def run():
             last_err = None
+            # 视频大、弱网易断：给足续传次数，每次从断点接着下而非重头。
+            tries = 12 if ext in _COMPLETE_ONLY_EXT else _MEDIA_DL_TRIES
             try:
-                for attempt in range(_MEDIA_DL_TRIES):
+                for attempt in range(tries):
                     try:
+                        existing = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
                         # 并发闸门：整段下载（含连接与读流）都在信号量内，
                         # 避免收藏列表一次性拉十几张图把代理打垮。
-                        # 视频/音频走独立闸门，不与封面图排队互挡（见其定义处注释）。
+                        # 视频/音频走独立闸门，不与封面图排队互挡。
                         _sem = (_media_dl_sem_video if ext in _COMPLETE_ONLY_EXT
                                 else _media_dl_sem)
                         with _sem:
                             cookie = _x_cookie_header()
                             headers = xrun.build_headers(cookie, with_bearer=True)
+                            if existing > 0:
+                                headers = dict(headers)
+                                headers['Range'] = f'bytes={existing}-'
                             # 优先走连接复用（twimg 取图明显更快）；失败则回退 urllib
                             up = None
                             resp = None
                             sess = xrun._media_session()
                             if sess is not None:
                                 try:
-                                    # SOCKS 只作用于建立连接这一步：连接一旦建立就还原全局 socket
                                     xrun._apply_socks()
                                     try:
                                         resp = sess.get(url, headers=headers,
@@ -561,45 +566,60 @@ def create_blueprint(host):
                                         url, headers=headers), timeout=60)
                                 finally:
                                     xrun._restore_socks()
-                            # 记下上游声明的长度，用于事后校验完整性：代理掐断连接时
-                            # up.read() 会提前返回空，只凭「size>0」判成功会把残缺文件
-                            # 永久写进 LRU 缓存。
-                            try:
-                                _hdrs = (resp.headers if resp is not None
-                                         else (up.headers if up is not None else {}))
-                                _declared = int(
-                                    _hdrs.get('Content-Length') or 0) or None
-                            except Exception:
-                                _declared = None
-                            # 共享给「边下边播」的降级路径：它必须知道资源的**真实总长**。
-                            # 否则只能拿当前已下字节数冒充总长，浏览器据此认为文件已完整，
-                            # 实际拿到截断内容 → mp4 无法起播、进度条也错。
-                            if _declared:
-                                with _media_dl_lock:
-                                    _media_declared_size[url] = _declared
-                            try:
-                                with open(tmp_path, 'wb') as f:
-                                    if resp is not None:
-                                        for chunk in resp.iter_content(65536):
-                                            if chunk:
+                            _hdrs = (resp.headers if resp is not None
+                                     else (up.headers if up is not None else {}))
+                            _status = (getattr(resp, 'status_code', None) or getattr(resp, 'status', None)
+                                       if resp is not None else getattr(up, 'status', 0))
+                            # 416：上游确认 .part 已覆盖全部字节，直接登记，不再传数据。
+                            if _status == 416 and existing > 0:
+                                _total = existing
+                            else:
+                                # 206 续传时 Content-Length 是剩余长度；总长取 Content-Range 的分母。
+                                # 边下边播依赖真实总长来给出正确 Content-Range，否则进度条/起播都错。
+                                try:
+                                    _clen = int(_hdrs.get('Content-Length') or 0) or None
+                                except Exception:
+                                    _clen = None
+                                _total = None
+                                if _status == 206:
+                                    _cr = _hdrs.get('Content-Range') or ''
+                                    if '/' in _cr:
+                                        try:
+                                            _total = int(_cr.rsplit('/', 1)[1])
+                                        except Exception:
+                                            pass
+                                    if _total is None and _clen is not None:
+                                        _total = existing + _clen
+                                else:
+                                    _total = _clen   # 200：上游忽略 Range，将整段覆盖
+                                if _total:
+                                    with _media_dl_lock:
+                                        _media_declared_size[url] = _total
+                                # 206 追加到断点；200 从头覆盖（上游不支持 Range）。
+                                _mode = 'ab' if _status == 206 else 'wb'
+                                try:
+                                    with open(tmp_path, _mode) as f:
+                                        if resp is not None:
+                                            for chunk in resp.iter_content(65536):
+                                                if chunk:
+                                                    f.write(chunk)
+                                        else:
+                                            while True:
+                                                chunk = up.read(65536)
+                                                if not chunk:
+                                                    break
                                                 f.write(chunk)
-                                    else:
-                                        while True:
-                                            chunk = up.read(65536)
-                                            if not chunk:
-                                                break
-                                            f.write(chunk)
-                            finally:
-                                for _c in (resp, up):
-                                    try:
-                                        if _c is not None:
-                                            _c.close()
-                                    except Exception:
-                                        pass
+                                finally:
+                                    for _c in (resp, up):
+                                        try:
+                                            if _c is not None:
+                                                _c.close()
+                                        except Exception:
+                                            pass
                         _got = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
-                        # 只有「拿全了」才算成功；上游未给长度（chunked）时退化为原判定
-                        if _got > 0 and (_declared is None or _got >= _declared):
-                            # 必须检查登记结果：_cache_put_file 改名失败时返回 None 且不抛异常，
+                        # 只有「拿全了」才算成功；上游未给长度（chunked）时退化为 size>0。
+                        if _got > 0 and (_total is None or _got >= _total):
+                            # 必须检查登记结果：改名失败时返回 None 且不抛异常，
                             # 不看返回值就当成功会让 .part 永久残留、缓存永不生效。
                             if _cache_put_file(url, tmp_path, ext,
                                                keep_on_fail=True) is not None:
@@ -607,17 +627,12 @@ def create_blueprint(host):
                                 break
                             raise RuntimeError('登记缓存失败(.part 改名被占用)')
                         raise RuntimeError(
-                            f'下载不完整: 实得 {_got} 字节 / 上游声明 {_declared}')
+                            f'下载不完整: 实得 {_got} / 声明 {_total} (第 {attempt+1}/{tries} 次)')
                     except Exception as e:
                         last_err = e
-                        # 清理半成品，别让 .part 污染缓存
-                        try:
-                            if os.path.exists(tmp_path):
-                                os.remove(tmp_path)
-                        except Exception:
-                            pass
-                        if attempt < _MEDIA_DL_TRIES - 1:
-                            time.sleep(1.2 * (attempt + 1))   # 退避后重试
+                        # 保留 .part 已下字节供下次 Range 续传，不再整段丢弃重来。
+                        if attempt < tries - 1:
+                            time.sleep(min(1.2 * (attempt + 1), 5))   # 退避后续传
                             continue
             finally:
                 if last_err is not None:
