@@ -1306,6 +1306,7 @@
 
           <div class="flt-adv">
             <b>反垃圾 / 反机器人（进阶）</b>
+            <label class="flt-inline"><input type="checkbox" id="flt-linkads" /> 屏蔽纯短链导流广告（无图无正文、高浏览低互动）</label>
             <label class="flt-inline"><input type="checkbox" id="flt-dedupe" /> 正文去重（批量群发只留一条）</label>
             <label class="flt-inline"><input type="checkbox" id="flt-noavatar" /> 隐藏无头像账号</label>
             <label class="flt-inline">最小互动数（赞+转+评，低于此值隐藏，0=不限）
@@ -7698,7 +7699,7 @@
   }
   const SRCH_FILTER_DEF = {
     keywords: [], users: [], regex: false, dedupe: true,
-    noAvatar: false, minLikes: 0, minFollowers: 0, maxRatio: 0,
+    blockLinkAds: true, noAvatar: false, minLikes: 0, minFollowers: 0, maxRatio: 0,
   };
   let srchFilterCfg = Object.assign({}, SRCH_FILTER_DEF);
   let _fltHidden = 0;                 // 上一轮被过滤掉的数量（用于统计提示）
@@ -7714,6 +7715,7 @@
       users: Array.isArray(c.users) ? c.users.map((s) => String(s || '').trim()).filter(Boolean) : [],
       regex: !!c.regex,
       dedupe: c.dedupe !== false,
+      blockLinkAds: c.blockLinkAds !== false,
       noAvatar: !!c.noAvatar,
       minLikes: Number(c.minLikes) || 0,
       minFollowers: Number(c.minFollowers) || 0,
@@ -7734,20 +7736,30 @@
   // 「是否需要执行过滤」：含 dedupe（默认开），决定渲染时是否走过滤分支
   function filterActive() {
     const c = srchFilterCfg;
-    return !!(c.keywords.length || c.users.length || c.noAvatar || c.dedupe
+    return !!(c.keywords.length || c.users.length || c.noAvatar || c.dedupe || c.blockLinkAds
       || c.minLikes > 0 || c.minFollowers > 0 || c.maxRatio > 0);
   }
   // 「用户是否配置了屏蔽规则」：不含 dedupe（它是默认行为，不是用户配的），
   // 用于按钮高亮——否则默认状态下按钮就是亮的，会误导用户以为自己开过过滤。
   function filterConfiguredOf(c) {
-    return !!(c.keywords.length || c.users.length || c.noAvatar
+    return !!(c.keywords.length || c.users.length || c.noAvatar || c.blockLinkAds
       || c.minLikes > 0 || c.minFollowers > 0 || c.maxRatio > 0);
   }
   function filterConfigured() { return filterConfiguredOf(srchFilterCfg); }
+  function isBareLinkAd(t) {
+    const raw = String((t && t.text) || '').trim();
+    if (!/^https?:\/\/t\.co\/[A-Za-z0-9_]+$/.test(raw)) return false;
+    if ((t.media && t.media.length) || t.quoted || t.retweeted_by) return false;
+    const eng = (Number(t.favorite_count) || 0) + (Number(t.retweet_count) || 0)
+      + (Number(t.reply_count) || 0);
+    const views = Number(t.view_count) || 0;
+    return eng <= 2 && (views === 0 || views >= 100);
+  }
   // 返回 true=保留；false=屏蔽。seenText 为本次渲染的正文集合（供去重）
   function srchFilterOk(t, seenText) {
     const c = srchFilterCfg;
     const text = String(t.text || '');
+    if (c.blockLinkAds && isBareLinkAd(t)) return false;
     const a = t.author || {};
     const sn = String(a.screen_name || '').toLowerCase().replace(/^@/, '');
 
@@ -7801,7 +7813,7 @@
     btn.classList.toggle('on', on);
     if (badge) badge.textContent = n ? ` ${n}` : '';
     btn.title = on
-      ? `过滤已启用（屏蔽词 ${c.keywords.length} / 用户 ${c.users.length}），本轮隐藏 ${_fltHidden} 条`
+      ? `过滤已启用（屏蔽词 ${c.keywords.length} / 用户 ${c.users.length}${c.blockLinkAds ? ' / 短链广告' : ''}），本轮隐藏 ${_fltHidden} 条`
       : '配置搜索过滤（屏蔽广告/机器人）';
   }
 
@@ -8574,6 +8586,7 @@
   const fltKw = $('flt-keywords');
   const fltUsers = $('flt-users');
   const fltRegex = $('flt-regex');
+  const fltLinkAds = $('flt-linkads');
   const fltDedupe = $('flt-dedupe');
   const fltNoAvatar = $('flt-noavatar');
   const fltMinLikes = $('flt-minlikes');
@@ -8586,6 +8599,7 @@
     if (fltKw) fltKw.value = (c.keywords || []).join('\n');
     if (fltUsers) fltUsers.value = (c.users || []).join('\n');
     if (fltRegex) fltRegex.checked = !!c.regex;
+    if (fltLinkAds) fltLinkAds.checked = c.blockLinkAds !== false;
     if (fltDedupe) fltDedupe.checked = !!c.dedupe;
     if (fltNoAvatar) fltNoAvatar.checked = !!c.noAvatar;
     if (fltMinLikes) fltMinLikes.value = c.minLikes || 0;
@@ -8599,6 +8613,7 @@
       keywords: lines(fltKw),
       users: lines(fltUsers),
       regex: !!(fltRegex && fltRegex.checked),
+      blockLinkAds: !(fltLinkAds && fltLinkAds.checked === false),
       dedupe: !!(fltDedupe && fltDedupe.checked),
       noAvatar: !!(fltNoAvatar && fltNoAvatar.checked),
       minLikes: Number((fltMinLikes && fltMinLikes.value) || 0),
@@ -8631,7 +8646,7 @@
     saveSearchFilter();
     fltFillForm();
     if (activeView === 'search') renderSrchProduct();
-    if (fltStat) fltStat.textContent = '已重置为默认（仅保留正文去重）';
+    if (fltStat) fltStat.textContent = '已重置为默认（正文去重 + 短链广告屏蔽）';
   });
   // 启动时载入过滤配置（跨设备同步）
   loadSearchFilter();
