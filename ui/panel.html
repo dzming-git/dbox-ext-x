@@ -2399,16 +2399,22 @@
     else unlockFullscreenOrientation();
   });
 
-  // 销毁灯箱里的视频：停播 + 销毁 hls + 摘掉挂到 document 上的全屏监听。
-  // 切换渲染 / 过渡收尾 / 关闭灯箱三处都要做同样的事，散着写迟早漏一处——
-  // 漏掉任意一个都会让已废弃的视频继续下载分片或继续响应全屏事件。
+  const _activeVideos = new Set();
   function _destroyLbVideo(v) {
     if (!v) return;
+    v._disposed = true;
+    _activeVideos.delete(v);
     try { v._cleanupFs && v._cleanupFs(); } catch (e) {}
     try { v._hls && v._hls.destroy(); } catch (e) {}
     try { v.pause(); } catch (e) {}
     try { v.removeAttribute('src'); v.load(); } catch (e) {}
   }
+  function stopAllMedia() {
+    if (_inlineVid) stopInlineVideo(_inlineVid);
+    _destroyLbVideo(lbEl.querySelector('video'));
+    for (const v of Array.from(_activeVideos)) _destroyLbVideo(v);
+  }
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopAllMedia(); });
 
   // 构建灯箱序列（图片 + 视频）。
   //
@@ -2482,11 +2488,16 @@
       // 吞掉，视频会**永远停在 0:00 干转**——用户只看到进度不动。
       // 与卡片一致：被拒后静音再试一次（静音播放是允许自动播放的）。
       const v = document.createElement('video');
+      _activeVideos.add(v);
       const tryPlay = () => {
+        if (v._disposed || !v.isConnected) return;
         try {
           const p = v.play();
           if (p && p.catch) {
-            p.catch(() => { try { v.muted = true; v.play().catch(() => {}); } catch (e) {} });
+            p.catch(() => {
+              if (v._disposed || !v.isConnected) return;
+              try { v.muted = true; v.play().catch(() => {}); } catch (e) {}
+            });
           }
         } catch (e) {}
       };
@@ -2767,10 +2778,9 @@
   let _inlineVid = null;
   function stopInlineVideo(rec) {
     if (!rec) return;
-    // 摘掉挂到 document 上的全屏监听，否则卡片视频关掉后仍会响应全屏事件
-    try { rec.v && rec.v._cleanupFs && rec.v._cleanupFs(); } catch (e) {}
-    try { rec.hls && rec.hls.destroy(); } catch (e) {}
-    try { rec.v.pause(); } catch (e) {}
+    _destroyLbVideo(rec.v);
+    try { rec._loadTimer && clearTimeout(rec._loadTimer); } catch (e) {}
+    try { rec._errTimer && clearTimeout(rec._errTimer); } catch (e) {}
     if (rec.el && rec.el._thumbHtml !== undefined) {
       // 还原多图网格的占满行布局（playInlineVideo 里临时改过 grid + 行高）
       if (rec.grid && rec.grid._jSaved) {
@@ -2856,6 +2866,7 @@
     if (_vh > 0) mediaEl.style.height = _vh + 'px';
     mediaEl.classList.add('playing');
     const v = document.createElement('video');
+    _activeVideos.add(v);
     v.controls = true; v.autoplay = true; v.playsInline = true; v.muted = false; v.preload = 'metadata';
     // 初始占位：先用封面尺寸防止塌陷，loadedmetadata 后会由 fitVideoToNaturalSize 覆盖为真实比例。
     // 背景用浅灰 + 透明：避免「满宽黑框闪一下」再缩成正常尺寸的观感；metadata 就绪后 fit 并淡入。
@@ -2864,10 +2875,14 @@
     // 起播：浏览器普遍拦截「带声音的自动播放」（移动端是常态），被拒时静音重试，
     // 保证至少能播出来，而不是静默停在转圈/黑屏。
     const tryPlay = () => {
+      if (v._disposed || !v.isConnected) return;
       try {
         const p = v.play();
         if (p && p.catch) {
-          p.catch(() => { try { v.muted = true; v.play().catch(() => {}); } catch (e) {} });
+          p.catch(() => {
+            if (v._disposed || !v.isConnected) return;
+            try { v.muted = true; v.play().catch(() => {}); } catch (e) {}
+          });
         }
       } catch (e) {}
     };
@@ -3009,7 +3024,7 @@
         try { document.removeEventListener('fullscreenchange', sync); } catch (e) {}
       };
       v._hls = hls;
-      _inlineVid = { el: mediaEl, v, hls, close, grid: inGridEl };
+      _inlineVid = { el: mediaEl, v, hls, close, grid: inGridEl, _loadTimer };
     } else if (mp4) {
       v.src = mp4;
       // mp4 的 loadedmetadata 已在上面统一监听（onMeta），这里只补 play
@@ -3027,7 +3042,10 @@
           v.src = '';
           v.load();
           // 微任务延迟确保 src='' 已生效
-          setTimeout(() => { if (_inlineVid && _inlineVid.v === v) { v.src = prev; v.load(); } }, 50);
+          const t = setTimeout(() => {
+            if (!v._disposed && _inlineVid && _inlineVid.v === v) { v.src = prev; v.load(); }
+          }, 50);
+          if (_inlineVid) _inlineVid._errTimer = t;
         } else {
           // 重试仍失败：在播放器内显示错误提示，让用户知道不是卡了而是源不可用
           if (v.parentNode) {
@@ -3041,7 +3059,7 @@
         }
       };
       v.addEventListener('error', _onMp4Error);
-      _inlineVid = { el: mediaEl, v, hls: null, close, grid: inGridEl };
+      _inlineVid = { el: mediaEl, v, hls: null, close, grid: inGridEl, _loadTimer };
     } else {
       mediaEl.innerHTML = mediaEl._thumbHtml; mediaEl.classList.remove('playing');  // 无可用源：还原缩略图
       if (m3u8) {  // 本应是 m3u8 但 hls.js 未加载：明确提示，而非静默还原缩略图
@@ -3074,7 +3092,10 @@
 
   function closeDrillViaApp(kind) {
     // 直接关闭浮层，确保「返回」按钮始终有效（不再依赖 popstate 时序）
-    if (kind === 'lb') lbEl.classList.remove('active');
+    if (kind === 'lb') {
+      _destroyLbVideo(lbEl.querySelector('video'));
+      lbEl.classList.remove('active');
+    }
     else if (kind === 'detail') {
       hideDetailLayer();
       // 推文详情是一个 URL（#/tweet/<id>），「返回」＝回到来源列表页。
@@ -3566,6 +3587,7 @@
   let lastListRoute = null;   // 最近一次所处的列表路由（推文详情页的「返回」目标）
   function switchView(v, opts) {
     opts = opts || {};
+    stopAllMedia();
     const silent = !!opts.silent;
     const fromUrl = !!opts.fromUrl;
     if (!silent) userSwitchedView = true;
